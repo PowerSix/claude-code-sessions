@@ -87,15 +87,14 @@
     not connected, or one never recorded, is 'dormant' too: it cannot be
     shown to be gone.  '*' never sweeps dormant memory.
 
-    A session that moved leaves its old sidecar and %TEMP% dir behind.  Those
-    are listed only when no live transcript mentions them, not just the
-    session's own: Claude Code records spilled tool output by absolute path,
-    a moved transcript really does keep reading the old location, and a copy
-    made under a new session ID keeps reading the old ID's files.  A
-    transcript that cannot be read counts as a reference.  So does one that
-    only discussed a path, since the two cannot be told apart; the listing
-    says how many dirs it held back and which transcripts hold them, and
-    the -Delete plan names the session next to each dir it keeps.
+    A session that moved leaves its old sidecar and %TEMP% dir behind, and
+    those are listed like any other leftover, even when a transcript still
+    mentions their path.  Nearly every such mention is a directory listing,
+    a printout or a discussion, and none of them needs the dir.  The one
+    real use, a moved or copied session reading the old ID's saved tool
+    output, costs that session only the full copy of old output it already
+    holds a preview of.  To move work to another folder, hand it off to a
+    new session there instead of moving the transcript.
 
     What cannot be checked is never called an orphan.  If the project
     directories cannot all be listed, nothing is listed; a directory that
@@ -212,7 +211,7 @@
 
     A file whose name is not a session ID (notes.jsonl, say) is deleted on
     its own: only a real session ID has a footprint to sweep. A sidecar or
-    %TEMP% dir that another session's transcript still mentions is kept.
+    %TEMP% dir goes with its session even if another transcript mentions it.
 
     The answer is checked against a fresh look at the disk before anything
     goes: a session that started meanwhile is skipped, the shared data stays
@@ -226,7 +225,7 @@
 .PARAMETER Orphans
     List leftovers no live session can reach: memory of folders with no
     sessions left, empty project dirs, sidecars of deleted sessions,
-    unreferenced leftovers of moved sessions, .bak files, a misplaced
+    leftovers of moved sessions, .bak files, a misplaced
     MEMORY.md, the file-history, session-env and tasks dirs of deleted
     sessions, jobs dirs no session matches, %TEMP% dirs of deleted sessions
     and empty ones, and dead registry entries. Each row says why it is
@@ -622,7 +621,6 @@ $ProjectsRoot = Join-Path $env:USERPROFILE '.claude\projects'
 $ClaudeRoot   = Join-Path $env:USERPROFILE '.claude'
 $UserHome     = $env:USERPROFILE
 $OrphanScanIncomplete = $false   # set by Get-OrphanItems when it could not look
-$OrphanWithheld = 0; $OrphanWithheldBy = @()   # and what it held back, and why
 $OriginCache = $null             # filled on first need by Resolve-FolderLabel
 
 $Esc = [char]27
@@ -726,7 +724,7 @@ ${Bold}SAFETY${Reset}
   ${Dim}- An unreadable registry entry of a running session stops every delete.${Reset}
   ${Dim}- A UUID or title that matches both copies of a moved session is refused.${Reset}
   ${Dim}- A sidecar goes with -Delete only once no transcript with that UUID exists in${Reset}
-  ${Dim}  ANY project dir, and never while another transcript still mentions it.${Reset}
+  ${Dim}  ANY project dir.${Reset}
   ${Dim}- What cannot be read is never treated as empty or as an orphan.${Reset}
   ${Dim}- After the answer, everything is checked against the disk again.${Reset}
   ${Dim}- To preview a delete, run it and answer no: the plan is the preview.${Reset}
@@ -1752,21 +1750,16 @@ function Get-OrphanItems {
     # unknown which sessions are live, so nothing is listed at all. A project
     # dir, store or temp dir that cannot be listed is skipped, never treated
     # as empty. A memory folder on a drive or share that is not connected is
-    # 'dormant', not 'gone'. And a sidecar or temp dir any live transcript
-    # still mentions by path is never listed, whatever its session ID says:
-    # a session moved the CLAUDE.md way gets a NEW ID and still reads the old
-    # ID's saved tool output.
+    # 'dormant', not 'gone'. A sidecar or temp dir is an orphan once its
+    # session is gone or has moved to another folder, whatever another
+    # transcript says about its path (the -Delete plan says why).
     #
     # -Scoped builds only the rows the -Delete plan keeps: a path carrying one
     # of -ScopeIds, or lying under one of -ScopeRoots. The plan filters on the
-    # same rule afterwards; building every other row first meant checking each
-    # of them against every live transcript, most of the plan's wait.
-    # -KnownReferenced: dirs the plan itself already found a live transcript
-    # mentioning. They are never orphans, so they are not built as rows, and
-    # the transcripts are not read a second time to learn the same thing.
+    # same rule afterwards; building every other row first meant sizing all
+    # of them for nothing.
     param([string[]]$GoneTranscripts = @(), [string[]]$GonePaths = @(), [switch]$NoFold,
-          [switch]$Scoped, [string[]]$ScopeIds = @(), [string[]]$ScopeRoots = @(),
-          [string[]]$KnownReferenced = @())
+          [switch]$Scoped, [string[]]$ScopeIds = @(), [string[]]$ScopeRoots = @())
     $inScope = {
         param([string[]]$Paths)
         if (-not $Scoped) { return $true }
@@ -1778,9 +1771,6 @@ function Get-OrphanItems {
     }
     # Set when the scan gave up, so callers can tell "none" from "could not look".
     $script:OrphanScanIncomplete = $false
-    # Leftovers held back because a live transcript mentions them, and which
-    # transcripts those are, so the listing can say so instead of hiding them.
-    $script:OrphanWithheld = 0; $script:OrphanWithheldBy = @()
     $uuidRx   = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     $tempRoot = Get-ClaudeTempRoot
     $origin   = Get-ProjectOrigin
@@ -1788,18 +1778,15 @@ function Get-OrphanItems {
     $skipped  = New-Object System.Collections.Generic.List[string]
 
     # Live = has a root transcript somewhere, or is running right now.
-    $txDirs = @{}; $txPaths = @{}
+    $txDirs = @{}
     $listErr = $null
     $projDirs = @(Get-ChildItem -LiteralPath $ProjectsRoot -Directory -Force -ErrorAction SilentlyContinue -ErrorVariable +listErr)
     foreach ($pd in $projDirs) {
         # Not -Filter: see the scan; it hides an unreadable dir.
         foreach ($t in Get-ChildItem -LiteralPath $pd.FullName -File -Force -ErrorAction SilentlyContinue -ErrorVariable +listErr | Where-Object Extension -eq '.jsonl') {
             if ($gone -contains $t.FullName) { continue }
-            if (-not $txDirs.ContainsKey($t.BaseName)) {
-                $txDirs[$t.BaseName]  = New-Object System.Collections.Generic.List[string]
-                $txPaths[$t.BaseName] = New-Object System.Collections.Generic.List[string]
-            }
-            $txDirs[$t.BaseName].Add($pd.Name); $txPaths[$t.BaseName].Add($t.FullName)
+            if (-not $txDirs.ContainsKey($t.BaseName)) { $txDirs[$t.BaseName] = New-Object System.Collections.Generic.List[string] }
+            $txDirs[$t.BaseName].Add($pd.Name)
         }
     }
     if ($listErr) {
@@ -1829,7 +1816,6 @@ function Get-OrphanItems {
     $add = {
         param([string]$Kind, [string]$State, [string]$Folder, [string]$Why, [string[]]$Paths, [string]$Note)
         if (-not (& $inScope $Paths)) { return $null }
-        if ($KnownReferenced.Count -and @($Paths | Where-Object { $KnownReferenced -contains $_ }).Count) { return $null }
         $files = 0; $bytes = [long]0; $errs = 0; $newest = $null
         foreach ($p in $Paths) {
             $st = Get-PathStats -Path $p
@@ -1847,13 +1833,6 @@ function Get-OrphanItems {
         $items.Add($row)
         return $row
     }
-    # Sidecar and temp rows wait here for the reference check below.
-    $refCands = New-Object System.Collections.Generic.List[object]
-    $needles = {
-        param([string]$Prefix, [string]$Dir, [string]$Id)
-        @("$Prefix\\$Dir\\$Id", "$Prefix/$Dir/$Id", "$Prefix\$Dir\$Id")
-    }
-
     foreach ($pd in $projDirs) {
         $kidErr = $null
         $kids   = @(Get-ChildItem -LiteralPath $pd.FullName -Force -ErrorAction SilentlyContinue -ErrorVariable +kidErr | Where-Object { $gone -notcontains $_.FullName })
@@ -1890,13 +1869,11 @@ function Get-OrphanItems {
         foreach ($k in $kids) {
             if ($k.PSIsContainer -and $k.Name -match $uuidRx) {
                 if ($liveIds -notcontains $k.Name) {
-                    $row = & $add 'sidecar' 'orphan' $folder 'session gone' @($k.FullName) ''
-                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'projects' $pd.Name $k.Name) }) }
+                    [void](& $add 'sidecar' 'orphan' $folder 'session gone' @($k.FullName) '')
                 } elseif ($running -notcontains $k.Name -and $txDirs.ContainsKey($k.Name) -and $txDirs[$k.Name] -notcontains $pd.Name) {
                     # Stranded: the session moved and left its old sidecar here.
                     $to = @($txDirs[$k.Name] | ForEach-Object { & $folderOf $_ }) -join ', '
-                    $row = & $add 'sidecar' 'orphan' $folder 'session moved; unreferenced' @($k.FullName) "left behind when the session moved to $to; no transcript points here"
-                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'projects' $pd.Name $k.Name) }) }
+                    [void](& $add 'sidecar' 'orphan' $folder 'session moved' @($k.FullName) "left behind when the session moved to $to")
                 }
             } elseif (-not $k.PSIsContainer -and $k.Extension -ne '.jsonl') {
                 # Only names we can account for. An unrecognized file might be
@@ -1939,12 +1916,10 @@ function Get-OrphanItems {
             }
             foreach ($k in $kids | Where-Object { $_.PSIsContainer -and $_.Name -match $uuidRx }) {
                 if ($liveIds -notcontains $k.Name) {
-                    $row = & $add 'temp' 'orphan' $folder 'session gone' @($k.FullName) ''
-                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'claude' $pd.Name $k.Name) }) }
+                    [void](& $add 'temp' 'orphan' $folder 'session gone' @($k.FullName) '')
                 } elseif ($running -notcontains $k.Name -and $txDirs.ContainsKey($k.Name) -and $txDirs[$k.Name] -notcontains $pd.Name) {
                     $to = @($txDirs[$k.Name] | ForEach-Object { & $folderOf $_ }) -join ', '
-                    $row = & $add 'temp' 'orphan' $folder 'session moved; unreferenced' @($k.FullName) "left behind when the session moved to $to; no transcript points here"
-                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'claude' $pd.Name $k.Name) }) }
+                    [void](& $add 'temp' 'orphan' $folder 'session moved' @($k.FullName) "left behind when the session moved to $to")
                 }
             }
         }
@@ -1958,22 +1933,6 @@ function Get-OrphanItems {
         [void](& $add 'registry' 'orphan' '' 'process gone' $paths '')
     }
 
-    # Drop every sidecar or temp row a live transcript still mentions by path.
-    if ($refCands.Count) {
-        # Sorted: hashtable order changes from one run to the next (string
-        # hashing is randomized per process), and the first transcript to
-        # mention a dir is the one named as holding it.
-        $live = @($txPaths.Values | ForEach-Object { $_ } | Sort-Object)
-        $refs = Find-ReferencedCandidate -Candidates ([object[]]$refCands) -Transcripts $live
-        foreach ($i in $refs.Hit) { [void]$items.Remove($refCands[$i].Row) }
-        if (-not $refs.Unreadable.Count -and $refs.Hit.Count) {
-            $script:OrphanWithheld   = $refs.Hit.Count
-            $script:OrphanWithheldBy = [string[]]@($refs.By.Values | Sort-Object -Unique)
-        }
-        if ($refs.Unreadable.Count) {
-            Write-Warning ("{0} live transcript(s) could not be read, so sidecar and temp leftovers are not listed: any of them might still point there. First: {1}" -f $refs.Unreadable.Count, (Split-Path $refs.Unreadable[0] -Leaf))
-        }
-    }
     if ($skipped.Count) {
         Write-Warning ("{0} dir(s) could not be listed and were skipped, not treated as empty: {1}" -f $skipped.Count, (@($skipped | ForEach-Object { ConvertTo-DisplayPath $_ }) -join ', '))
     }
@@ -2012,81 +1971,6 @@ function Get-OrphanItems {
     return $sorted
 }
 
-function Find-ReferencedCandidate {
-    # One streaming pass over the given live transcripts, returning the
-    # indexes of candidates (rows with an Id and path Needles) that some
-    # transcript mentions. A transcript that cannot be read makes every
-    # candidate count as referenced: unknown is not the same as unused.
-    # .By maps each hit to the transcript that mentioned it first, so callers
-    # can say which session is holding a dir, not just that one is.
-    #
-    # Every needle is <word><sep><dir><sep><session ID>, the word 'projects'
-    # or 'claude' and sep one of \\ / \. So the search jumps between
-    # occurrences of the word with its first separator character (a .NET
-    # IndexOf, vectorized), reads the dir and ID that follow, and looks the
-    # result up. That costs what the number of such path mentions costs, not
-    # the number of lines or candidates: the line-by-line regex it replaced
-    # took 28 s for -Orphans on 710 MB of transcripts, and 233 s with 54
-    # candidates; this took about 4 s for either. Text is read in chunks, each
-    # starting with the tail of the one before, so a path that a chunk
-    # boundary splits is still found whole in the next.
-    param([object[]]$Candidates, [string[]]$Transcripts)
-    $hit = New-Object 'System.Collections.Generic.HashSet[int]'
-    $by  = @{}
-    $unreadable = New-Object System.Collections.Generic.List[string]
-    $all = { for ($i = 0; $i -lt $Candidates.Count; $i++) { [void]$hit.Add($i) } }
-    # Needle -> candidate indexes, lowercased: paths compare case-insensitively.
-    $want  = @{}
-    $words = New-Object 'System.Collections.Generic.HashSet[string]'
-    $maxDir = 0; $maxLen = 0
-    for ($i = 0; $i -lt $Candidates.Count; $i++) {
-        foreach ($nd in $Candidates[$i].Needles) {
-            # A needle of any other shape would never be found, and an unfound
-            # reference lets a delete take a dir that is still in use. Stop.
-            if ($nd -notmatch '^(projects|claude)(\\\\|/|\\)([^\\/]+)\2[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
-                throw "Find-ReferencedCandidate: a needle of an unexpected shape: $nd"
-            }
-            [void]$words.Add($Matches[1] + $Matches[2].Substring(0, 1))
-            $maxDir = [Math]::Max($maxDir, $Matches[3].Length); $maxLen = [Math]::Max($maxLen, $nd.Length)
-            $k = $nd.ToLowerInvariant()
-            if (-not $want.ContainsKey($k)) { $want[$k] = New-Object System.Collections.Generic.List[int] }
-            $want[$k].Add($i)
-        }
-    }
-    $keep = $maxLen + 1
-    $buf  = New-Object char[] (4MB)
-    $ic   = [StringComparison]::OrdinalIgnoreCase
-    foreach ($t in $Transcripts) {
-        if ($hit.Count -eq $Candidates.Count) { break }
-        $sr = $null
-        try {
-            $sr = [IO.StreamReader]::new([IO.FileStream]::new($t, 'Open', 'Read', 'ReadWrite'))
-            $tail = ''
-            while (($n = $sr.Read($buf, 0, $buf.Length)) -gt 0) {
-                $text = $tail + [string]::new($buf, 0, $n)
-                foreach ($word in $words) {
-                    $p = $text.IndexOf($word, $ic)
-                    while ($p -ge 0) {
-                        # The separator starts with the word's last character.
-                        $q   = $p + $word.Length - 1
-                        $sep = if ($q + 1 -lt $text.Length -and $text[$q] -eq '\' -and $text[$q + 1] -eq '\') { '\\' } else { [string]$text[$q] }
-                        $d0  = $q + $sep.Length
-                        # Bounded: no candidate's dir is longer than $maxDir.
-                        $span = [Math]::Min($maxDir + $sep.Length, $text.Length - $d0)
-                        $d1  = if ($span -gt 0) { $text.IndexOf($sep, $d0, $span, [StringComparison]::Ordinal) } else { -1 }
-                        if ($d1 -gt $d0 -and $d1 + $sep.Length + 36 -le $text.Length) {
-                            $k = $text.Substring($p, $d1 + $sep.Length + 36 - $p).ToLowerInvariant()
-                            if ($want.ContainsKey($k)) { foreach ($i in $want[$k]) { if ($hit.Add($i)) { $by[$i] = $t } } }
-                        }
-                        $p = $text.IndexOf($word, $p + 1, $ic)
-                    }
-                }
-                $tail = if ($text.Length -gt $keep) { $text.Substring($text.Length - $keep) } else { $text }
-            }
-        } catch { $unreadable.Add($t); & $all; break } finally { if ($sr) { $sr.Dispose() } }
-    }
-    return @{ Hit = [int[]]@($hit); Unreadable = [string[]]$unreadable; By = $by }
-}
 
 function Select-Orphans {
     # Orphan selectors: o# (or a bare #) from the listing, a kind name, a
@@ -2116,21 +2000,12 @@ if (Test-Path $formatXml) {
 
 if ($Orphans) {
     $orphanItems = @(Get-OrphanItems)
-    # Held back rather than hidden: name what is pinning them, since a
-    # transcript that only discussed a path pins it too.
-    $withheldNote = {
-        if (-not $script:OrphanWithheld) { return }
-        $who = @($script:OrphanWithheldBy | ForEach-Object {
-            '{0} in {1}' -f (Split-Path $_ -Leaf), (Resolve-FolderLabel -Cwd '' -DirName (Split-Path (Split-Path $_ -Parent) -Leaf))
-        }) -join '; '
-        Write-Host ("{0}{1} leftover dir(s) of deleted or moved sessions not listed: a live transcript still points at them ({2}).{3}" -f $Dim, $script:OrphanWithheld, $who, $Reset)
-    }
 
     if (-not $Delete) {
         Write-Host ''
         if ($orphanItems.Count -eq 0) {
             if ($script:OrphanScanIncomplete) { Write-Host 'Could not check for orphans; see the warning above.' }
-            else { Write-Host 'No orphans or leftovers found.'; & $withheldNote }
+            else { Write-Host 'No orphans or leftovers found.' }
             Write-Host ''
             return
         }
@@ -2139,7 +2014,6 @@ if ($Orphans) {
         Write-Host ("{0}orphan = nothing will ever read it again. dormant = memory that may load again (its folder exists, or could not be checked).{1}" -f $Dim, $Reset)
         Write-Host ("{0}Remove with -Orphans -Delete <o#|kind|path fragment|*>. Those take orphans only; dormant memory needs its o# or the word dormant.{1}" -f $Dim, $Reset)
         Write-Host ("{0}Never listed, kept by design: history.jsonl (your prompts outlive their sessions), .claude.json, paste-cache\.{1}" -f $Dim, $Reset)
-        & $withheldNote
         $partial = @($orphanItems | Where-Object Errors)
         if ($partial.Count) {
             Write-Host ("{0}{1} item(s) could not be read in full, so their Files and Size are a floor: {2}.{3}" -f $Yellow, $partial.Count, (@($partial | ForEach-Object { "o$($_.Index)" }) -join ', '), $Reset)
@@ -2586,7 +2460,6 @@ if ($Delete) {
             $transcriptsByUuid[$u].Add($f.FullName)
         }
     }
-    $allTranscripts = @($transcriptsByUuid.Values | ForEach-Object { $_ })
     $listingIncomplete = [bool]($ListErr -or $txErr)
     $tempRoot = Get-ClaudeTempRoot
 
@@ -2602,9 +2475,6 @@ if ($Delete) {
     }
     $targetPaths     = @($targets | ForEach-Object FullPath)
     $footprintByUuid = @{}
-    # Dirs the plan already found another transcript using, so the leftover
-    # check below need not read every transcript again to find the same.
-    $keptByPlan = New-Object System.Collections.Generic.List[string]
 
     Write-Host ''
     if ($aiOnly.Count) {
@@ -2648,7 +2518,7 @@ if ($Delete) {
                 }) -join ', '
                 $notes.Add("Everything else this session owns is KEPT: the same session ID is still alive in $where.")
             } elseif ($listingIncomplete) {
-                $notes.Add('Everything else this session owns is KEPT: a project dir could not be listed, and it might hold a copy of this session or a transcript still using its files.')
+                $notes.Add('Everything else this session owns is KEPT: a project dir could not be listed, and it might hold a copy of this session.')
             } else {
                 # @() because Get-SessionFootprint's List is unrolled on output.
                 $paths = @(Get-SessionFootprint -Uuid $key)
@@ -2660,43 +2530,13 @@ if ($Delete) {
                     if ($paths -contains $jobsPath) { $notes.Add("Kept jobs\${prefix}: another session shares that ID prefix.") }
                     $paths = @($paths | Where-Object { $_ -ne $jobsPath })
                 }
-                # A sidecar or temp dir another live transcript still mentions
-                # by path stays: a session moved the CLAUDE.md way gets a new ID
-                # and keeps reading the old ID's saved tool output.
-                $cands = @(foreach ($p in $paths) {
-                    $dirName = Split-Path (Split-Path $p -Parent) -Leaf
-                    if ($p.StartsWith("$ProjectsRoot\", [StringComparison]::OrdinalIgnoreCase)) {
-                        [pscustomobject]@{ Path = $p; Id = $key; Needles = @("projects\\$dirName\\$key", "projects/$dirName/$key", "projects\$dirName\$key") }
-                    } elseif ($p.StartsWith("$tempRoot\", [StringComparison]::OrdinalIgnoreCase)) {
-                        [pscustomobject]@{ Path = $p; Id = $key; Needles = @("claude\\$dirName\\$key", "claude/$dirName/$key", "claude\$dirName\$key") }
-                    }
-                })
-                # Sorted, so the session named as holding a dir is the same
-                # every run: hashtable order is not.
-                $others = @($allTranscripts | Where-Object { $targetPaths -notcontains $_ } | Sort-Object)
-                if ($cands.Count -and $others.Count) {
-                    $refs = Find-ReferencedCandidate -Candidates $cands -Transcripts $others
-                    $keep = @($refs.Hit | ForEach-Object { $cands[$_].Path })
-                    foreach ($kp in $keep) { $keptByPlan.Add($kp) }
-                    if ($keep.Count) {
-                        $paths = @($paths | Where-Object { $keep -notcontains $_ })
-                        if ($refs.Unreadable.Count) {
-                            $notes.Add(("Kept {0}: another transcript could not be read, so it might still use them." -f (@($keep | ForEach-Object { ConvertTo-DisplayPath $_ }) -join ', ')))
-                        } else {
-                            # Named, because a transcript that merely discussed
-                            # a path pins it too, and only you can tell which.
-                            $notes.Add("Kept, because another session's transcript still points there:")
-                            foreach ($i in $refs.Hit) {
-                                $tp  = $refs.By[$i]
-                                $who = @($AllSessions | Where-Object FullPath -eq $tp)[0]
-                                $label = if ($who) {
-                                    '[{0}] {1} in {2}{3}' -f $who.Index, (Get-ShownTitle $who), $who.Folder, $(if (& $isRunning $who) { ', running now' } else { '' })
-                                } elseif ($tp) { Split-Path $tp -Leaf } else { 'another transcript' }
-                                $notes.Add(('  {0}  <- {1}' -f (ConvertTo-DisplayPath $cands[$i].Path), $label))
-                            }
-                        }
-                    }
-                }
+                # A sidecar or temp dir goes with its session even when another
+                # transcript mentions its path. Up to 2026-11 it stayed then, for
+                # sessions moved by hand to a new folder that kept reading the
+                # old ID's saved tool output. Nearly every such mention turned
+                # out to be a listing, a printout or a discussion, which kept
+                # dead dirs forever, and sessions are not moved any more: work
+                # changes folders through a handoff, and the old one is deleted.
                 $footprintByUuid[$key] = $paths
                 foreach ($part in Get-FootprintParts -Paths $paths) { $parts.Add($part) }
             }
@@ -2735,9 +2575,9 @@ if ($Delete) {
     $vacated = @($projPaths | Where-Object { -not (& $othersIn $_) -and $runningDirs -notcontains (Split-Path $_ -Leaf) })
     $roots   = @($vacated | ForEach-Object { $_; Join-Path $tempRoot (Split-Path $_ -Leaf) })
     $ids     = @($groups.Keys | Where-Object { Test-SessionId $_ })
-    # -Scoped: built for these rows only, so it no longer checks every other
-    # leftover against every live transcript. The filter below stays.
-    $leftBehind = @(Get-OrphanItems -GoneTranscripts $targetPaths -GonePaths $footprint -NoFold -Scoped -ScopeIds $ids -ScopeRoots $roots -KnownReferenced $keptByPlan.ToArray() | Where-Object {
+    # -Scoped: built for these rows only, so it does not size every other
+    # leftover on disk. The filter below stays.
+    $leftBehind = @(Get-OrphanItems -GoneTranscripts $targetPaths -GonePaths $footprint -NoFold -Scoped -ScopeIds $ids -ScopeRoots $roots | Where-Object {
         $it = $_
         if ($it.Kind -eq 'project' -or ($it.Kind -eq 'temp' -and $it.Why -eq 'empty')) { return $false }
         @($it.Paths | Where-Object {

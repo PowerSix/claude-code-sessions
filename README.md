@@ -352,7 +352,7 @@ last session there keeps it and the plan says so.
 If the same session ID also lives in another folder (a moved or copied
 session), only the transcript goes and the plan says the rest is kept for the
 surviving copy. With `all`, what the deleted copy leaves in its own folder
-goes too, except anything a remaining transcript still mentions.
+goes too.
 
 A file in a project dir whose name is not a session ID (`notes.jsonl`, say)
 is listed like any transcript but deleted on its own: only a real session ID
@@ -375,10 +375,10 @@ behind with nothing pointing at it, so `-Delete` sweeps the whole footprint:
 | `jobs\<first-8-hex>\` | background jobs | background job state and timeline |
 | `%TEMP%\claude\*\<uuid>\` | background task output | output of background shell tasks |
 
-A sidecar or `%TEMP%` dir that another session's transcript still mentions is
-kept, and the plan names that session next to the dir (see
-[Orphans](#orphans) for why a mere mention counts). `jobs\` is keyed by only the first 8
-characters of the session ID, so it is kept when another session shares them.
+A sidecar or `%TEMP%` dir goes with its session even when another session's
+transcript mentions its path (see [Orphans](#orphans) for why). `jobs\` is
+keyed by only the first 8 characters of the session ID, so it is kept when
+another session shares them.
 
 Answered `yes`, it never touches:
 
@@ -428,33 +428,27 @@ listed at all, because nothing in this tool will ever remove it.
 |---|---|---|
 | `memory` | a project's `memory\` | the project has no sessions left |
 | `project` | a project dir | it holds no sessions and no memory |
-| `sidecar` | `projects\<proj>\<uuid>\` | its session is gone, or the session moved, and no live transcript mentions it |
+| `sidecar` | `projects\<proj>\<uuid>\` | its session is gone, or the session moved to another folder |
 | `backup` | `*.bak` in a project dir | always (a hand-made session move leaves these) |
 | `stray` | `MEMORY.md` loose in a project dir | always: only `memory\MEMORY.md` is read |
 | `file-history`, `session-env`, `tasks` | `<store>\<uuid>\` | its session is gone |
 | `jobs` | `jobs\<first-8-hex>\` | no live session has that ID prefix |
-| `temp` | `%TEMP%\claude\<proj>\...` | its session is gone or moved and no live transcript mentions it, or the dir is empty |
+| `temp` | `%TEMP%\claude\<proj>\...` | its session is gone or moved to another folder, or the dir is empty |
 | `registry` | `sessions\<pid>.json` and its `.key` | that process is gone |
 
 Empty dirs of one kind fold into one row (`22 empty dirs`); the path shows the
 first one and how many more.
 
-**Moved sessions keep reading their old location.** Claude Code records large
-tool output and background task output by absolute path, so a session that
-was moved to another folder still points at its old sidecar and `%TEMP%` dir.
-A copy made under a new session ID still reads the old ID's files. So a
-sidecar or temp dir is listed only when no live transcript mentions it, in
-any spelling, whichever session that transcript belongs to. A transcript that
-cannot be read counts as a mention, and so does one that merely discussed the
-path (a session spent debugging these very folders will pin them), because
-the two cannot be told apart. Nothing is hidden silently: the listing ends
-with how many dirs were held back and which transcripts hold them, and the
-`-Delete` plan names the session next to each dir it keeps:
-
-```
-    Kept, because another session's transcript still points there:
-      ~\.claude\projects\C--Users-you-Code-MyApp32\b2c3d4e5-2222-4bbb-8ccc-2b3c4d5e6f70  <- [7] release notes in \Code\MyApp32
-```
+**A mention does not keep a dir.** Other transcripts often contain these
+paths: a directory listing, a search hit, a session that was debugging these
+very folders. None of that needs the dir, so it does not stop a sidecar or
+`%TEMP%` dir from being listed or deleted. The one real use is a session moved
+or copied to another folder by hand: Claude Code records large tool output by
+absolute path, so the moved session still points into its old ID's sidecar.
+Deleting that costs it only the full copy of old tool output, of which its
+transcript keeps a preview. To move work to another folder, hand it off
+instead: have the old session write down what it knows, start a new session
+in the right folder with that note, and delete the old one.
 
 **What cannot be checked is never called an orphan.** If the project dirs
 cannot all be listed, `-Orphans` lists nothing and says it could not check. A
@@ -473,7 +467,7 @@ Get-ClaudeCodeSessions -Orphans -Delete b2c3d4e5     # any orphan whose path con
 
 It asks for `yes` only, and after the answer checks every item against the
 disk again: anything that stopped being an orphan meanwhile (a session
-started in that folder, a transcript began mentioning that sidecar) is kept.
+started in that folder, say) is kept.
 A project dir or `%TEMP%` dir this leaves empty is removed too. Memory items
 in the plan list their file names, so you can see what knowledge you are
 throwing away.
@@ -510,8 +504,7 @@ throwing away.
 - **The footprint is found everywhere.** A sidecar directory lands wherever
   the `cwd` was when the tool ran, so it can end up under a different project
   directory than its transcript. A sidecar goes with `-Delete` only once no
-  transcript with that UUID remains in **any** project directory, and never
-  while another transcript still mentions it.
+  transcript with that UUID remains in **any** project directory.
 - **Duplicate UUIDs are handled.** The same UUID really can appear as a root
   transcript in two project directories (a session whose `cwd` changed, or one
   relocated by hand). The copies share one footprint, listed once, and it is
