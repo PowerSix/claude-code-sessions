@@ -587,6 +587,11 @@ Sessions sort by `Folder` ascending, then `Modified` descending.
 - The script never *modifies* session files. The only write operations are
   `-Delete` and `-Orphans -Delete`. `-Resume` writes nothing itself; the
   `claude` it starts goes on writing the transcript as usual.
+- Within one PowerShell window, a transcript that has not changed since the
+  last run is not read again, so a listing followed by `-Delete` reads your
+  transcripts once. What was read is checked against each file's size and
+  last write time, kept in memory only, and forgotten whenever the script
+  itself changes.
 - If `.claude\projects` is redirected into OneDrive, Files-On-Demand marks
   synced directories `ReadOnly + ReparsePoint`. Both `Remove-Item` and
   `Directory.Delete` fail on those with access-denied until the attribute is

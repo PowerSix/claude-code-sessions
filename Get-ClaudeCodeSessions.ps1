@@ -840,20 +840,27 @@ function Get-SessionData {
     # variable names are case-insensitive, so a local $turns would collide with
     # it and fail to accept a List.
     $turnList = New-Object System.Collections.Generic.List[object]
-    $customTitle = ''
-    $aiTitle = ''
-    $lastAiLine = $null
-    $context = $null
-    $model = ''
-    $firstCwd = $null
     $wantTurns = -not ($Light -or $CwdOnly)
 
     if ([string]::IsNullOrWhiteSpace($JsonlPath)) {
         return @{ Turns = $turnList; Cwd = $null; CustomTitle = ''; AiTitle = ''; Context = $null; Model = ''; ReadError = $false }
     }
 
-    $triage = $true
+    # -Light leaves Model and Context until the end. Parsing every reply only
+    # to keep the last one was most of the table's run time (9 of 9.4 s for
+    # 78k replies in 710 MB of transcripts). Instead every line the loop would
+    # parse also goes into a ring of the last 64, raw, and after the loop they
+    # are parsed newest first until both are settled: the same rules, read
+    # backwards. If 64 lines cannot settle them, the answer may lie further
+    # back, so the file is read again the old way.
+    $ringSize = 64
+    $triage = $true; $mayDefer = $Light -and -not $CwdOnly
     while ($true) {
+        $customTitle = ''; $aiTitle = ''; $lastAiLine = $null
+        $context = $null; $model = ''; $firstCwd = $null
+        $defer = $triage -and $mayDefer
+        $ring = if ($defer) { New-Object string[] $ringSize } else { $null }
+        $ringCount = 0
         try {
             $sr = [IO.StreamReader]::new([IO.FileStream]::new($JsonlPath, 'Open', 'Read', 'ReadWrite'))
         } catch {
@@ -885,8 +892,15 @@ function Get-SessionData {
                     }
                     $recognized++
                     # User records cannot change the title, context or model.
-                    # A line carrying the assistant marker is always parsed.
                     if ($isUser -and -not $isAsst -and -not $wantTurns -and $firstCwd) { continue }
+                    if ($defer) {
+                        # Exactly the lines the old loop parsed, so the ring
+                        # sorts them by their parsed type and nothing else
+                        # has to be reasoned out. Once the cwd is known, a
+                        # reply's only use is Model and Context.
+                        $ring[$ringCount % $ringSize] = $line; $ringCount++
+                        if ($isAsst -and $firstCwd) { continue }
+                    }
                 }
                 # -AsHashtable: a record with keys that differ only by case (or
                 # an empty key) is legal JSON that plain ConvertFrom-Json drops,
@@ -905,8 +919,10 @@ function Get-SessionData {
                 if ($obj.type -eq 'system' -and $obj.subtype -eq 'compact_boundary') {
                     # Without postTokens the pre-compact figure would be stale, so
                     # report unknown until the next reply sets it again.
-                    $post = if ($obj.compactMetadata) { $obj.compactMetadata.postTokens }
-                    $context = if ($post) { [long]$post } else { $null }
+                    if (-not $defer) {
+                        $post = if ($obj.compactMetadata) { $obj.compactMetadata.postTokens }
+                        $context = if ($post) { [long]$post } else { $null }
+                    }
                     continue
                 }
 
@@ -914,7 +930,7 @@ function Get-SessionData {
                 if (-not $obj.message) { continue }
                 if ($obj.isSidechain -and -not $Subagent) { continue }
 
-                if ($obj.type -eq 'assistant' -and $obj.message.model -and $obj.message.model -ne '<synthetic>') {
+                if (-not $defer -and $obj.type -eq 'assistant' -and $obj.message.model -and $obj.message.model -ne '<synthetic>') {
                     $model = [string]$obj.message.model
                     $u = $obj.message.usage
                     if ($u) {
@@ -958,6 +974,35 @@ function Get-SessionData {
             $sr.Dispose()
         }
         if ($triage -and $readAny -and $recognized -eq 0) { $triage = $false; continue }
+        if ($defer) {
+            # Newest first. The first real reply gives Model; the first real
+            # reply with usage, or a compaction, whichever is newer, gives
+            # Context.
+            $gotModel = $false; $gotCtx = $false
+            $n = [Math]::Min($ringCount, $ringSize)
+            for ($j = 1; $j -le $n -and -not ($gotModel -and $gotCtx); $j++) {
+                try { $o = $ring[($ringCount - $j) % $ringSize] | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { continue }
+                if ($o.type -eq 'system' -and $o.subtype -eq 'compact_boundary') {
+                    if (-not $gotCtx) {
+                        $post = if ($o.compactMetadata) { $o.compactMetadata.postTokens }
+                        $context = if ($post) { [long]$post } else { $null }
+                        $gotCtx = $true
+                    }
+                    continue
+                }
+                if ($o.type -ne 'assistant' -or -not $o.message) { continue }
+                if ($o.isSidechain -and -not $Subagent) { continue }
+                if (-not $o.message.model -or $o.message.model -eq '<synthetic>') { continue }
+                if (-not $gotModel) { $model = [string]$o.message.model; $gotModel = $true }
+                $u = $o.message.usage
+                if (-not $gotCtx -and $u) {
+                    $context = [long]$u.input_tokens + [long]$u.cache_creation_input_tokens +
+                               [long]$u.cache_read_input_tokens + [long]$u.output_tokens
+                    $gotCtx = $true
+                }
+            }
+            if (-not ($gotModel -and $gotCtx) -and $ringCount -gt $ringSize) { $mayDefer = $false; continue }
+        }
         break
     }
     if ($lastAiLine) {
@@ -1711,7 +1756,26 @@ function Get-OrphanItems {
     # still mentions by path is never listed, whatever its session ID says:
     # a session moved the CLAUDE.md way gets a NEW ID and still reads the old
     # ID's saved tool output.
-    param([string[]]$GoneTranscripts = @(), [string[]]$GonePaths = @(), [switch]$NoFold)
+    #
+    # -Scoped builds only the rows the -Delete plan keeps: a path carrying one
+    # of -ScopeIds, or lying under one of -ScopeRoots. The plan filters on the
+    # same rule afterwards; building every other row first meant checking each
+    # of them against every live transcript, most of the plan's wait.
+    # -KnownReferenced: dirs the plan itself already found a live transcript
+    # mentioning. They are never orphans, so they are not built as rows, and
+    # the transcripts are not read a second time to learn the same thing.
+    param([string[]]$GoneTranscripts = @(), [string[]]$GonePaths = @(), [switch]$NoFold,
+          [switch]$Scoped, [string[]]$ScopeIds = @(), [string[]]$ScopeRoots = @(),
+          [string[]]$KnownReferenced = @())
+    $inScope = {
+        param([string[]]$Paths)
+        if (-not $Scoped) { return $true }
+        foreach ($p in $Paths) {
+            foreach ($sid in $ScopeIds) { if ($p.IndexOf($sid, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+            foreach ($under in $ScopeRoots) { if ($p.StartsWith("$under\", [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+        }
+        return $false
+    }
     # Set when the scan gave up, so callers can tell "none" from "could not look".
     $script:OrphanScanIncomplete = $false
     # Leftovers held back because a live transcript mentions them, and which
@@ -1764,6 +1828,8 @@ function Get-OrphanItems {
     $items = New-Object System.Collections.Generic.List[object]
     $add = {
         param([string]$Kind, [string]$State, [string]$Folder, [string]$Why, [string[]]$Paths, [string]$Note)
+        if (-not (& $inScope $Paths)) { return $null }
+        if ($KnownReferenced.Count -and @($Paths | Where-Object { $KnownReferenced -contains $_ }).Count) { return $null }
         $files = 0; $bytes = [long]0; $errs = 0; $newest = $null
         foreach ($p in $Paths) {
             $st = Get-PathStats -Path $p
@@ -1825,12 +1891,12 @@ function Get-OrphanItems {
             if ($k.PSIsContainer -and $k.Name -match $uuidRx) {
                 if ($liveIds -notcontains $k.Name) {
                     $row = & $add 'sidecar' 'orphan' $folder 'session gone' @($k.FullName) ''
-                    $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'projects' $pd.Name $k.Name) })
+                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'projects' $pd.Name $k.Name) }) }
                 } elseif ($running -notcontains $k.Name -and $txDirs.ContainsKey($k.Name) -and $txDirs[$k.Name] -notcontains $pd.Name) {
                     # Stranded: the session moved and left its old sidecar here.
                     $to = @($txDirs[$k.Name] | ForEach-Object { & $folderOf $_ }) -join ', '
                     $row = & $add 'sidecar' 'orphan' $folder 'session moved; unreferenced' @($k.FullName) "left behind when the session moved to $to; no transcript points here"
-                    $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'projects' $pd.Name $k.Name) })
+                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'projects' $pd.Name $k.Name) }) }
                 }
             } elseif (-not $k.PSIsContainer -and $k.Extension -ne '.jsonl') {
                 # Only names we can account for. An unrecognized file might be
@@ -1874,11 +1940,11 @@ function Get-OrphanItems {
             foreach ($k in $kids | Where-Object { $_.PSIsContainer -and $_.Name -match $uuidRx }) {
                 if ($liveIds -notcontains $k.Name) {
                     $row = & $add 'temp' 'orphan' $folder 'session gone' @($k.FullName) ''
-                    $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'claude' $pd.Name $k.Name) })
+                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'claude' $pd.Name $k.Name) }) }
                 } elseif ($running -notcontains $k.Name -and $txDirs.ContainsKey($k.Name) -and $txDirs[$k.Name] -notcontains $pd.Name) {
                     $to = @($txDirs[$k.Name] | ForEach-Object { & $folderOf $_ }) -join ', '
                     $row = & $add 'temp' 'orphan' $folder 'session moved; unreferenced' @($k.FullName) "left behind when the session moved to $to; no transcript points here"
-                    $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'claude' $pd.Name $k.Name) })
+                    if ($row) { $refCands.Add([pscustomobject]@{ Row = $row; Id = $k.Name; Needles = (& $needles 'claude' $pd.Name $k.Name) }) }
                 }
             }
         }
@@ -1894,7 +1960,10 @@ function Get-OrphanItems {
 
     # Drop every sidecar or temp row a live transcript still mentions by path.
     if ($refCands.Count) {
-        $live = @($txPaths.Values | ForEach-Object { $_ })
+        # Sorted: hashtable order changes from one run to the next (string
+        # hashing is randomized per process), and the first transcript to
+        # mention a dir is the one named as holding it.
+        $live = @($txPaths.Values | ForEach-Object { $_ } | Sort-Object)
         $refs = Find-ReferencedCandidate -Candidates ([object[]]$refCands) -Transcripts $live
         foreach ($i in $refs.Hit) { [void]$items.Remove($refCands[$i].Row) }
         if (-not $refs.Unreadable.Count -and $refs.Hit.Count) {
@@ -1945,33 +2014,76 @@ function Get-OrphanItems {
 
 function Find-ReferencedCandidate {
     # One streaming pass over the given live transcripts, returning the
-    # indexes of candidates (rows with an Id and path Needles) that some line
-    # mentions. A cheap regex over all candidate IDs picks the few lines worth
-    # checking, so this costs one read when nothing is a candidate's. A
-    # transcript that cannot be read makes every candidate count as
-    # referenced: unknown is not the same as unused.
+    # indexes of candidates (rows with an Id and path Needles) that some
+    # transcript mentions. A transcript that cannot be read makes every
+    # candidate count as referenced: unknown is not the same as unused.
     # .By maps each hit to the transcript that mentioned it first, so callers
     # can say which session is holding a dir, not just that one is.
+    #
+    # Every needle is <word><sep><dir><sep><session ID>, the word 'projects'
+    # or 'claude' and sep one of \\ / \. So the search jumps between
+    # occurrences of the word with its first separator character (a .NET
+    # IndexOf, vectorized), reads the dir and ID that follow, and looks the
+    # result up. That costs what the number of such path mentions costs, not
+    # the number of lines or candidates: the line-by-line regex it replaced
+    # took 28 s for -Orphans on 710 MB of transcripts, and 233 s with 54
+    # candidates; this took about 4 s for either. Text is read in chunks, each
+    # starting with the tail of the one before, so a path that a chunk
+    # boundary splits is still found whole in the next.
     param([object[]]$Candidates, [string[]]$Transcripts)
     $hit = New-Object 'System.Collections.Generic.HashSet[int]'
     $by  = @{}
     $unreadable = New-Object System.Collections.Generic.List[string]
     $all = { for ($i = 0; $i -lt $Candidates.Count; $i++) { [void]$hit.Add($i) } }
-    $rx  = [regex]::new((@($Candidates | ForEach-Object { [regex]::Escape($_.Id) } | Sort-Object -Unique) -join '|'), 'IgnoreCase')
+    # Needle -> candidate indexes, lowercased: paths compare case-insensitively.
+    $want  = @{}
+    $words = New-Object 'System.Collections.Generic.HashSet[string]'
+    $maxDir = 0; $maxLen = 0
+    for ($i = 0; $i -lt $Candidates.Count; $i++) {
+        foreach ($nd in $Candidates[$i].Needles) {
+            # A needle of any other shape would never be found, and an unfound
+            # reference lets a delete take a dir that is still in use. Stop.
+            if ($nd -notmatch '^(projects|claude)(\\\\|/|\\)([^\\/]+)\2[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+                throw "Find-ReferencedCandidate: a needle of an unexpected shape: $nd"
+            }
+            [void]$words.Add($Matches[1] + $Matches[2].Substring(0, 1))
+            $maxDir = [Math]::Max($maxDir, $Matches[3].Length); $maxLen = [Math]::Max($maxLen, $nd.Length)
+            $k = $nd.ToLowerInvariant()
+            if (-not $want.ContainsKey($k)) { $want[$k] = New-Object System.Collections.Generic.List[int] }
+            $want[$k].Add($i)
+        }
+    }
+    $keep = $maxLen + 1
+    $buf  = New-Object char[] (4MB)
+    $ic   = [StringComparison]::OrdinalIgnoreCase
     foreach ($t in $Transcripts) {
         if ($hit.Count -eq $Candidates.Count) { break }
-        try { $sr = [IO.StreamReader]::new([IO.FileStream]::new($t, 'Open', 'Read', 'ReadWrite')) } catch { $unreadable.Add($t); & $all; break }
+        $sr = $null
         try {
-            while ($null -ne ($line = $sr.ReadLine())) {
-                if (-not $rx.IsMatch($line)) { continue }
-                for ($i = 0; $i -lt $Candidates.Count; $i++) {
-                    if ($hit.Contains($i) -or $line.IndexOf($Candidates[$i].Id, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-                    foreach ($nd in $Candidates[$i].Needles) {
-                        if ($line.IndexOf($nd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { [void]$hit.Add($i); $by[$i] = $t; break }
+            $sr = [IO.StreamReader]::new([IO.FileStream]::new($t, 'Open', 'Read', 'ReadWrite'))
+            $tail = ''
+            while (($n = $sr.Read($buf, 0, $buf.Length)) -gt 0) {
+                $text = $tail + [string]::new($buf, 0, $n)
+                foreach ($word in $words) {
+                    $p = $text.IndexOf($word, $ic)
+                    while ($p -ge 0) {
+                        # The separator starts with the word's last character.
+                        $q   = $p + $word.Length - 1
+                        $sep = if ($q + 1 -lt $text.Length -and $text[$q] -eq '\' -and $text[$q + 1] -eq '\') { '\\' } else { [string]$text[$q] }
+                        $d0  = $q + $sep.Length
+                        # Bounded: no candidate's dir is longer than $maxDir.
+                        $span = [Math]::Min($maxDir + $sep.Length, $text.Length - $d0)
+                        $d1  = if ($span -gt 0) { $text.IndexOf($sep, $d0, $span, [StringComparison]::Ordinal) } else { -1 }
+                        if ($d1 -gt $d0 -and $d1 + $sep.Length + 36 -le $text.Length) {
+                            $k = $text.Substring($p, $d1 + $sep.Length + 36 - $p).ToLowerInvariant()
+                            if ($want.ContainsKey($k)) { foreach ($i in $want[$k]) { if ($hit.Add($i)) { $by[$i] = $t } } }
+                        }
+                        $p = $text.IndexOf($word, $p + 1, $ic)
                     }
                 }
+                $tail = if ($text.Length -gt $keep) { $text.Substring($text.Length - $keep) } else { $text }
             }
-        } catch { $unreadable.Add($t); & $all } finally { $sr.Dispose() }
+        } catch { $unreadable.Add($t); & $all; break } finally { if ($sr) { $sr.Dispose() } }
     }
     return @{ Hit = [int[]]@($hit); Unreadable = [string[]]$unreadable; By = $by }
 }
@@ -2159,6 +2271,21 @@ if ($Search) {
 # unless -Everywhere, but counted, so nothing is dropped without saying so.
 $AutoOnly = 0
 
+# What each transcript held when this PowerShell window last read it, so a
+# run right after another (a listing, then -Delete) reads only the ones that
+# changed. Checked against size and last write time: a transcript only ever
+# grows, so any change moves at least one of them. Kept in memory for as long
+# as the window is open, never on disk, and dropped whenever this script
+# changes, since a new version may read transcripts differently.
+$me = Get-Item -LiteralPath $PSCommandPath
+$ScanCacheVersion = '{0}|{1}' -f $me.Length, $me.LastWriteTimeUtc.Ticks
+# Get-Variable, not $global:..., which throws under StrictMode before it exists.
+$ScanCache = Get-Variable -Name CCSessionScanCache -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+if ($ScanCache -isnot [hashtable] -or -not $ScanCache.ContainsKey('Version') -or $ScanCache.Version -ne $ScanCacheVersion) {
+    $ScanCache = @{ Version = $ScanCacheVersion; Entries = @{} }
+    $global:CCSessionScanCache = $ScanCache
+}
+
 foreach ($dir in $ProjectDirs) {
     # Never -Filter for these: on a dir that cannot be listed, Get-ChildItem
     # -Filter returns nothing and raises no error at all (verified on 7.6),
@@ -2200,7 +2327,16 @@ foreach ($dir in $ProjectDirs) {
         }
 
         # -Light: the table needs no turn texts; -Open parses its session again.
-        $data = Get-SessionData -JsonlPath $file.FullName -Light -Subagent:$isSub
+        # Unchanged since this window's last run: what was read then (see
+        # $ScanCache above).
+        $cached = if ($ScanCache.Entries.ContainsKey($file.FullName)) { $ScanCache.Entries[$file.FullName] } else { $null }
+        if ($cached -and $cached.Length -eq $file.Length -and $cached.Ticks -eq $file.LastWriteTimeUtc.Ticks) {
+            $data = $cached.Data
+        } else {
+            $data = Get-SessionData -JsonlPath $file.FullName -Light -Subagent:$isSub
+            # Never kept: a file that could not be read is tried again next run.
+            if (-not $data.ReadError) { $ScanCache.Entries[$file.FullName] = @{ Length = $file.Length; Ticks = $file.LastWriteTimeUtc.Ticks; Data = $data } }
+        }
         if ($data.ReadError) { $Unreadable.Add($file.FullName) }
 
         $Sessions.Add([PSCustomObject]@{
@@ -2466,6 +2602,9 @@ if ($Delete) {
     }
     $targetPaths     = @($targets | ForEach-Object FullPath)
     $footprintByUuid = @{}
+    # Dirs the plan already found another transcript using, so the leftover
+    # check below need not read every transcript again to find the same.
+    $keptByPlan = New-Object System.Collections.Generic.List[string]
 
     Write-Host ''
     if ($aiOnly.Count) {
@@ -2532,10 +2671,13 @@ if ($Delete) {
                         [pscustomobject]@{ Path = $p; Id = $key; Needles = @("claude\\$dirName\\$key", "claude/$dirName/$key", "claude\$dirName\$key") }
                     }
                 })
-                $others = @($allTranscripts | Where-Object { $targetPaths -notcontains $_ })
+                # Sorted, so the session named as holding a dir is the same
+                # every run: hashtable order is not.
+                $others = @($allTranscripts | Where-Object { $targetPaths -notcontains $_ } | Sort-Object)
                 if ($cands.Count -and $others.Count) {
                     $refs = Find-ReferencedCandidate -Candidates $cands -Transcripts $others
                     $keep = @($refs.Hit | ForEach-Object { $cands[$_].Path })
+                    foreach ($kp in $keep) { $keptByPlan.Add($kp) }
                     if ($keep.Count) {
                         $paths = @($paths | Where-Object { $keep -notcontains $_ })
                         if ($refs.Unreadable.Count) {
@@ -2593,7 +2735,9 @@ if ($Delete) {
     $vacated = @($projPaths | Where-Object { -not (& $othersIn $_) -and $runningDirs -notcontains (Split-Path $_ -Leaf) })
     $roots   = @($vacated | ForEach-Object { $_; Join-Path $tempRoot (Split-Path $_ -Leaf) })
     $ids     = @($groups.Keys | Where-Object { Test-SessionId $_ })
-    $leftBehind = @(Get-OrphanItems -GoneTranscripts $targetPaths -GonePaths $footprint -NoFold | Where-Object {
+    # -Scoped: built for these rows only, so it no longer checks every other
+    # leftover against every live transcript. The filter below stays.
+    $leftBehind = @(Get-OrphanItems -GoneTranscripts $targetPaths -GonePaths $footprint -NoFold -Scoped -ScopeIds $ids -ScopeRoots $roots -KnownReferenced $keptByPlan.ToArray() | Where-Object {
         $it = $_
         if ($it.Kind -eq 'project' -or ($it.Kind -eq 'temp' -and $it.Why -eq 'empty')) { return $false }
         @($it.Paths | Where-Object {
